@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Account Activity Timeline — sample project</title>
+<style>
+  body{font-family:system-ui,sans-serif;margin:0;background:#f6f4ef;color:#16130e}
+  header{background:#16130e;color:#fff;padding:24px} header h1{margin:0;font-size:28px}
+  header p{margin:6px 0 0;color:#e8e2d4} main{max-width:980px;margin:0 auto;padding:20px}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:16px 0}
+  .card{background:#fff;border:1px solid #16130e;border-radius:10px;padding:14px}
+  .card b{font-size:24px;display:block} .filters{display:flex;flex-wrap:wrap;gap:10px;margin:14px 0;align-items:end}
+  label{font-weight:600;display:flex;flex-direction:column;gap:4px} select,input,textarea{padding:8px;border:1px solid #16130e;border-radius:6px;background:#fff;font:inherit}
+  button{padding:8px 14px;border:2px solid #16130e;border-radius:6px;background:#c8102e;color:#fff;font-weight:700;cursor:pointer}
+  button.secondary{background:#fff;color:#16130e} :focus-visible{outline:3px solid #c8102e;outline-offset:2px}
+  h2.month{margin:22px 0 8px;font-size:19px} h2.month span{font-weight:400;font-size:15px}
+  .item{background:#fff;border:1px solid #16130e;border-left:8px solid #16130e;border-radius:8px;padding:12px 14px;margin:8px 0;display:flex;flex-wrap:wrap;gap:10px;justify-content:space-between;align-items:center}
+  .item.in{border-left-color:#137333}.item.out{border-left-color:#c8102e}.item.info{border-left-color:#8a8a8a}
+  .tag{display:inline-block;border:1px solid #16130e;border-radius:999px;padding:1px 9px;margin-right:6px;font-size:13px;font-weight:700}
+  .Completed{background:#dcefe2}.Pending{background:#f2b705}.Failed{background:#c8102e;color:#fff}.Scheduled{background:#dce8f5}
+  .amount{font-size:19px;font-weight:800;text-align:right}.balance{font-size:13px;color:#444;text-align:right}
+  #drawer{background:#fff;border:2px solid #16130e;border-radius:12px;padding:18px;margin:16px 0}
+  #drawer[hidden]{display:none} .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px}
+</style>
+</head>
+<body>
+<header><h1>Account Activity Timeline</h1>
+<p>Sample customer account activity across insurance and retirement products — fictional data only, by Venkata Lakshmi Kothapalli, Full Stack Developer.</p></header>
+<main>
+  <section aria-label="Account summary"><div class="cards" id="cards"></div>
+  <p id="summary" aria-live="polite"></p></section>
+
+  <form class="filters" id="filters" aria-label="Filter activity">
+    <label>Category <select name="category"><option value="">All</option></select></label>
+    <label>Status <select name="status"><option value="">All</option></select></label>
+    <label>Product <select name="product"><option value="">All products</option></select></label>
+    <label>Direction <select name="direction"><option value="">All</option><option value="in">Money in</option><option value="out">Money out</option><option value="info">Informational</option></select></label>
+    <label>From <input name="from" type="date"></label>
+    <label>To <input name="to" type="date"></label>
+    <label>Min $ <input name="minAmount" type="number" min="0" step="0.01" size="6"></label>
+    <label>Max $ <input name="maxAmount" type="number" min="0" step="0.01" size="6"></label>
+    <label>Sort <select name="sort"><option value="newest">Newest</option><option value="oldest">Oldest</option><option value="amount-desc">Largest amount</option><option value="amount-asc">Smallest amount</option></select></label>
+    <label>Search <input name="q" type="search" placeholder="premium, claim, PAY-…"></label>
+    <label><span><input name="flaggedOnly" type="checkbox" value="true"> Flagged only</span></label>
+    <button type="submit">Apply filters</button>
+    <a id="csv" href="/api/export.csv" download>Download CSV</a>
+  </form>
+
+  <section id="drawer" aria-labelledby="drawer-title" hidden></section>
+  <section aria-label="Activity timeline"><div id="timeline"></div></section>
+  <div class="row"><button class="secondary" id="prev" type="button">Previous page</button>
+  <span id="pageinfo" aria-live="polite"></span>
+  <button class="secondary" id="next" type="button">Next page</button></div>
+</main>
+<script>
+const $ = (s) => document.querySelector(s);
+let page = 1, totalPages = 1, current = null;
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const signed = (a) => a.amountCents > 0 ? "+" + a.amount : a.amount;
+
+async function loadMeta() {
+  const m = await (await fetch("/api/meta")).json();
+  for (const v of m.categories) document.querySelector("select[name=category]").insertAdjacentHTML("beforeend", `<option>${v}</option>`);
+  for (const v of m.statuses) document.querySelector("select[name=status]").insertAdjacentHTML("beforeend", `<option>${v}</option>`);
+  for (const p of m.products) document.querySelector("select[name=product]").insertAdjacentHTML("beforeend", `<option value="${p.id}">${p.name}</option>`);
+  const s = m.summary;
+  $("#cards").innerHTML = [
+    ["Current balance", s.currentBalance], ["Money in (completed)", "+" + s.moneyIn],
+    ["Money out (completed)", s.moneyOut], ["Net", s.net],
+    ["Pending / Failed / Scheduled", `${s.pending} / ${s.failed} / ${s.scheduled}`],
+  ].map(([k, v]) => `<div class="card">${k}<b>${v}</b></div>`).join("");
+}
+
+function params() {
+  const p = new URLSearchParams();
+  for (const [k, v] of new FormData($("#filters"))) if (v) p.set(k, v);
+  return p;
+}
+
+async function load() {
+  const p = params(); p.set("page", page); p.set("pageSize", 10);
+  $("#csv").href = "/api/export.csv?" + params().toString();
+  const out = await (await fetch("/api/activities?" + p)).json();
+  if (!out.ok) { $("#summary").textContent = "Filter error: " + Object.values(out.errors).join("; "); return; }
+  totalPages = out.totalPages; page = out.page;
+  $("#summary").textContent = `${out.total} activities match. Only completed money events change the balance; pending, failed and scheduled items do not.`;
+  $("#pageinfo").textContent = `Page ${page} of ${totalPages}`;
+  const groups = Object.fromEntries(out.groups.map((g) => [g.month, g]));
+  let html = "", lastMonth = "";
+  for (const a of out.results) {
+    const month = a.date.slice(0, 7);
+    if (month !== lastMonth) {
+      const g = groups[month];
+      html += `<h2 class="month">${g ? esc(g.label) : month} <span>— ${g ? g.count : ""} matching, completed net ${g ? esc(g.net) : ""}</span></h2>`;
+      lastMonth = month;
+    }
+    html += `<article class="item ${a.direction}">
+      <div><strong>${esc(a.title)}</strong> ${a.flagged ? '<span class="tag">★ Flagged</span>' : ""}<br>
+      <span class="tag ${a.status}">${a.status}</span><span class="tag">${esc(a.category)}</span>${esc(a.product)} · ${a.date} · ${esc(a.reference)}</div>
+      <div><div class="amount">${a.amountCents === 0 ? "—" : signed(a)}</div>
+      <div class="balance">Balance after: ${esc(a.balanceAfter)}</div>
+      <button type="button" class="secondary" data-detail="${a.id}" aria-label="View details for ${esc(a.title)} on ${a.date}">Details</button></div>
+    </article>`;
+  }
+  $("#timeline").innerHTML = html || "<p>No activity matches these filters.</p>";
+  for (const b of document.querySelectorAll("[data-detail]"))
+    b.addEventListener("click", () => showDetail(b.dataset.detail));
+}
+
+async function showDetail(id) {
+  const out = await (await fetch("/api/activities/" + id)).json();
+  if (!out.ok) return;
+  current = out.activity;
+  const a = current;
+  $("#drawer").hidden = false;
+  $("#drawer").innerHTML = `
+    <h2 id="drawer-title" tabindex="-1">${esc(a.title)}</h2>
+    <p>${esc(a.description)}</p>
+    <p><span class="tag ${a.status}">${a.status}</span><span class="tag">${esc(a.category)}</span>
+    ${esc(a.product)} · ${a.date} · via ${esc(a.channel)} · reference ${esc(a.reference)}</p>
+    <p><strong>Amount:</strong> ${a.amountCents === 0 ? "Informational — no money moved" : signed(a)}
+    · <strong>Balance before:</strong> $${(a.balanceBeforeCents/100).toFixed(2)}
+    · <strong>Balance after:</strong> ${esc(a.balanceAfter)}
+    ${a.affectsBalance ? "" : "· <em>does not affect the balance</em>"}</p>
+    <h3>Status history</h3><ul>${a.history.map((h) => `<li><strong>${esc(h.status)}</strong> — ${esc(h.at)}: ${esc(h.note)}</li>`).join("")}</ul>
+    ${out.related.length ? `<h3>Related activity (same reference)</h3><ul>${out.related.map((r) => `<li>${r.date} — ${esc(r.title)} (${r.status})</li>`).join("")}</ul>` : ""}
+    <div class="row">
+      <button type="button" id="flag">${a.flagged ? "Remove flag" : "Flag for review"}</button>
+      <label>Note <input id="note" maxlength="280" value="${esc(a.note)}" size="36"></label>
+      <button type="button" class="secondary" id="savenote">Save note</button>
+      <button type="button" class="secondary" id="close">Close details</button>
+    </div><p id="drawer-msg" aria-live="polite"></p>`;
+  $("#drawer-title").focus();
+  $("#close").addEventListener("click", () => { $("#drawer").hidden = true; });
+  $("#flag").addEventListener("click", () => patch({ flagged: !current.flagged }));
+  $("#savenote").addEventListener("click", () => patch({ note: $("#note").value }));
+}
+
+async function patch(body) {
+  const out = await (await fetch("/api/activities/" + current.id, {
+    method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  })).json();
+  if (out.ok) { await load(); await showDetail(current.id); $("#drawer-msg").textContent = "Saved."; }
+  else $("#drawer-msg").textContent = "Error: " + Object.values(out.errors).join("; ");
+}
+
+$("#filters").addEventListener("submit", (e) => { e.preventDefault(); page = 1; load(); });
+$("#prev").addEventListener("click", () => { if (page > 1) { page--; load(); } });
+$("#next").addEventListener("click", () => { if (page < totalPages) { page++; load(); } });
+loadMeta().then(load);
+</script>
+</body>
+</html>
